@@ -49,7 +49,7 @@ and one dolt commit.
 Grammar (one command per line):
   close <id> [reason...]
   update <id> <key>=<value> [<key>=<value> ...]
-  comment <id> <text...>
+  comment <id> "<text>"
   create <type> <priority> <title...>
   dep add <from-id> <to-id> [type]
   dep remove <from-id> <to-id>
@@ -62,6 +62,8 @@ Supported dependency types: see 'bd dep add --help' (default: blocks)
 refuses the whole batch. A guarded update must actually change the issue;
 a no-op cannot fence a concurrent writer and is refused. The revision does
 not cover changes to the issue's graph.
+Two updates to the same issue with the same if_revision refuse the whole batch,
+because the first update changes its revision.
 
 For a bulk review, read each issue's revision from 'bd show --json', then
 write guarded updates and single-line comments to a batch file. Keep batches
@@ -539,7 +541,10 @@ func batchCommentArgs(args []string, actor string) (string, string, error) {
 	if len(args) < 2 {
 		return "", "", fmt.Errorf("comment requires <id> and <text>")
 	}
-	text := strings.Join(args[1:], " ")
+	if len(args) > 2 {
+		return "", "", fmt.Errorf("comment: quote the comment text")
+	}
+	text := args[1]
 	if err := issueops.ValidateAddCommentRequest(publicops.AddCommentRequest{
 		IssueID: args[0], Author: actor, Text: text,
 	}); err != nil {

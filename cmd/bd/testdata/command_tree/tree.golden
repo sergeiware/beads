@@ -465,7 +465,7 @@ bd batch
     | Grammar (one command per line):
     |   close <id> [reason...]
     |   update <id> <key>=<value> [<key>=<value> ...]
-    |   comment <id> <text...>
+    |   comment <id> "<text>"
     |   create <type> <priority> <title...>
     |   dep add <from-id> <to-id> [type]
     |   dep remove <from-id> <to-id>
@@ -478,6 +478,8 @@ bd batch
     | refuses the whole batch. A guarded update must actually change the issue;
     | a no-op cannot fence a concurrent writer and is refused. The revision does
     | not cover changes to the issue's graph.
+    | Two updates to the same issue with the same if_revision refuse the whole batch,
+    | because the first update changes its revision.
     |
     | For a bulk review, read each issue's revision from 'bd show --json', then
     | write guarded updates and single-line comments to a batch file. Keep batches

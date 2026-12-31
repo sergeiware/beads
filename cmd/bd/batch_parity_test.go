@@ -224,6 +224,29 @@ func TestProxiedServerBatchParity(t *testing.T) {
 	assertBatchParity(t, outcomes["classic"], outcomes["proxied"])
 }
 
+func TestBatchCommentPreservesQuotedText(t *testing.T) {
+	requireSharedProxiedServer(t)
+	bd := buildEmbeddedBD(t)
+	for _, env := range newCrossModeEnvs(t, bd, "bqc", "bqp") {
+		id := env.create(t, "Quoted batch comment")
+		unquoted := fmt.Sprintf("comment %s He said \"yes\"  twice\n", id)
+		if _, stderr, code := env.runStdin(t, unquoted, "batch"); code == 0 || !strings.Contains(stderr, "quote the comment text") {
+			t.Fatalf("[%s] unquoted text: exit=%d stderr=%q", env.mode, code, stderr)
+		}
+		quoted := fmt.Sprintf("comment %s \"He said \\\"yes\\\"  at C:\\\\work\"\n", id)
+		if out, stderr, code := env.runStdin(t, quoted, "batch"); code != 0 {
+			t.Fatalf("[%s] quoted text: exit=%d %s %s", env.mode, code, out, stderr)
+		}
+		var comments []types.Comment
+		if err := json.Unmarshal([]byte(env.mustRun(t, "comments", id, "--json")), &comments); err != nil {
+			t.Fatal(err)
+		}
+		if len(comments) != 1 || comments[0].Text != `He said "yes"  at C:\work` {
+			t.Fatalf("[%s] comments = %#v", env.mode, comments)
+		}
+	}
+}
+
 func TestProxiedServerBatchCommentParity(t *testing.T) {
 	requireSharedProxiedServer(t)
 	bd := buildEmbeddedBD(t)

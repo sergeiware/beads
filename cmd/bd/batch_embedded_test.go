@@ -15,6 +15,25 @@ import (
 	"github.com/steveyegge/beads/internal/types"
 )
 
+func TestBatchCommentQuotedTextEmbedded(t *testing.T) {
+	previousActor := getActor()
+	setActor("batch-test")
+	t.Cleanup(func() { setActor(previousActor) })
+	ctx := context.Background()
+	st := newTestStoreWithPrefix(t, filepath.Join(t.TempDir(), ".beads", "beads.db"), "tbc")
+	seedBatchTestIssues(t, ctx, st, "tbc-1")
+	if err := runBatchScriptInTx(t, ctx, st, "comment tbc-1 He said \"yes\"  twice\n"); err == nil || !strings.Contains(err.Error(), "quote the comment text") {
+		t.Fatalf("unquoted comment error = %v", err)
+	}
+	if err := runBatchScriptInTx(t, ctx, st, "comment tbc-1 \"He said \\\"yes\\\"  at C:\\\\work\"\n"); err != nil {
+		t.Fatal(err)
+	}
+	comments, err := st.GetIssueComments(ctx, "tbc-1")
+	if err != nil || len(comments) != 1 || comments[0].Text != `He said "yes"  at C:\work` {
+		t.Fatalf("comments = %#v, error = %v", comments, err)
+	}
+}
+
 func TestBatchUpdateRevisionGuardsWholeTransaction(t *testing.T) {
 	previousActor := getActor()
 	setActor("batch-test")
