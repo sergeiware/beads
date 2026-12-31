@@ -17,9 +17,11 @@ package storage
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/steveyegge/beads/internal/hooks"
 	"github.com/steveyegge/beads/internal/types"
+	publicops "github.com/steveyegge/beads/issueops"
 )
 
 // HookFiringStore wraps a DoltStorage and fires hooks after mutations.
@@ -838,6 +840,33 @@ func (t *hookTrackingTransaction) AddComment(ctx context.Context, issueID, actor
 		t.pending = append(t.pending, pendingHook{hooks.EventUpdate, issue})
 	}
 	return nil
+}
+
+func (t *hookTrackingTransaction) AddIssueComment(ctx context.Context, issueID, author, text string) (*types.Comment, error) {
+	writer, ok := t.Transaction.(StructuredCommentTransaction)
+	if !ok {
+		return nil, fmt.Errorf("structured comments are unavailable in this transaction")
+	}
+	comment, err := writer.AddIssueComment(ctx, issueID, author, text)
+	if err != nil {
+		return nil, err
+	}
+	if issue, err := t.Transaction.GetIssue(ctx, issueID); err == nil {
+		t.pending = append(t.pending, pendingHook{hooks.EventUpdate, issue})
+	}
+	return comment, nil
+}
+
+func (t *hookTrackingTransaction) GuardedUpdate(ctx context.Context, request publicops.UpdateRequest) (publicops.UpdateResult, error) {
+	writer, ok := t.Transaction.(GuardedUpdateTransaction)
+	if !ok {
+		return publicops.UpdateResult{}, fmt.Errorf("guarded updates are unavailable in this transaction")
+	}
+	result, err := writer.GuardedUpdate(ctx, request)
+	if err == nil && result.Changed && result.Issue != nil {
+		t.pending = append(t.pending, pendingHook{hooks.EventUpdate, result.Issue})
+	}
+	return result, err
 }
 
 // DeleteIssue passes through without firing hooks — delete is destructive

@@ -74,6 +74,24 @@ func TestTokenizeBatchLine(t *testing.T) {
 	}
 }
 
+func TestBatchCommentArgumentPreservesText(t *testing.T) {
+	ops, err := parseBatchScript(strings.NewReader("comment bd-1 He said \"yes\"  twice\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = batchCommentArgs(ops[0].args, "tester"); err == nil || !strings.Contains(err.Error(), "quote the comment text") {
+		t.Fatalf("unquoted comment error = %v", err)
+	}
+	ops, err = parseBatchScript(strings.NewReader("comment bd-1 \"He said \\\"yes\\\"  at C:\\\\work\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, text, err := batchCommentArgs(ops[0].args, "tester")
+	if err != nil || text != `He said "yes"  at C:\work` {
+		t.Fatalf("text=%q error=%v", text, err)
+	}
+}
+
 func TestParseBatchScript(t *testing.T) {
 	script := `# leading comment
 # another
