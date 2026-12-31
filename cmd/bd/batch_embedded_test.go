@@ -4,13 +4,145 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/steveyegge/beads/internal/storage"
+	"github.com/steveyegge/beads/internal/storage/dolt"
 	"github.com/steveyegge/beads/internal/types"
 )
+
+func TestBatchUpdateRevisionGuardsWholeTransaction(t *testing.T) {
+	previousActor := getActor()
+	setActor("batch-test")
+	t.Cleanup(func() { setActor(previousActor) })
+	ctx := context.Background()
+	st := newTestStoreWithPrefix(t, filepath.Join(t.TempDir(), ".beads", "beads.db"), "tbv")
+	seedBatchTestIssues(t, ctx, st, "tbv-1", "tbv-2")
+	issue, err := st.GetIssue(ctx, "tbv-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := issue.RowVersion
+	if err := runBatchScriptInTx(t, ctx, st, fmt.Sprintf("comment tbv-1 checked\nupdate tbv-2 status=in_progress if_revision=%d\n", version)); err != nil {
+		t.Fatalf("matching revision refused: %v", err)
+	}
+	if err := runBatchScriptInTx(t, ctx, st, fmt.Sprintf("comment tbv-1 stale\nupdate tbv-2 status=closed if_revision=%d\n", version)); err == nil {
+		t.Fatal("stale revision accepted")
+	}
+	comments, err := st.GetIssueComments(ctx, "tbv-1")
+	if err != nil || len(comments) != 1 || comments[0].Text != "checked" {
+		t.Fatalf("comments after stale batch = %#v, error = %v", comments, err)
+	}
+	issue, err = st.GetIssue(ctx, "tbv-2")
+	if err != nil || issue.Status != types.StatusInProgress {
+		t.Fatalf("issue after stale batch = %#v, error = %v", issue, err)
+	}
+	if err := runBatchScriptInTx(t, ctx, st, fmt.Sprintf("comment tbv-1 noop\nupdate tbv-2 status=in_progress if_revision=%d\n", issue.RowVersion)); err == nil {
+		t.Fatal("guarded no-op cannot fence concurrent writers and must be refused")
+	}
+	comments, err = st.GetIssueComments(ctx, "tbv-1")
+	if err != nil || len(comments) != 1 {
+		t.Fatalf("comments after guarded no-op = %#v, error = %v", comments, err)
+	}
+}
+
+func TestBatchGuardConcurrentWritersOneWins(t *testing.T) {
+	previousActor := getActor()
+	setActor("batch-test")
+	t.Cleanup(func() { setActor(previousActor) })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if testDoltServerPort == 0 {
+		t.Skip("Dolt test server not available")
+	}
+	path := filepath.Join(t.TempDir(), ".beads", "beads.db")
+	database := uniqueTestDBName(t)
+	writeTestMetadata(t, path, database)
+	cfg := &dolt.Config{Path: path, ServerHost: "127.0.0.1", ServerPort: testDoltServerPort, Database: database, CreateIfMissing: true}
+	st, err := dolt.New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close(); dropTestDatabase(database, testDoltServerPort) })
+	peer, err := dolt.New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { peer.Close() })
+	if err := st.SetConfig(ctx, "issue_prefix", "tbgc"); err != nil {
+		t.Fatal(err)
+	}
+	seedBatchTestIssues(t, ctx, st, "tbgc-1")
+	issue, err := st.GetIssue(ctx, "tbgc-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	ready := make(chan struct{}, 2)
+	release := make(chan struct{})
+	results := make(chan error, 2)
+	for priority, store := range []storage.DoltStorage{st, peer} {
+		go func(priority int, store storage.DoltStorage) {
+			<-start
+			script := fmt.Sprintf("comment tbgc-1 writer-%d\nupdate tbgc-1 priority=%d if_revision=%d\n", priority, priority, issue.RowVersion)
+			ops, err := parseBatchScript(strings.NewReader(script))
+			if err != nil {
+				results <- err
+				return
+			}
+			results <- store.RunInTransaction(ctx, "test: concurrent batch", func(tx storage.Transaction) error {
+				if _, err := tx.GetIssue(ctx, "tbgc-1"); err != nil {
+					return err
+				}
+				ready <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				for _, op := range ops {
+					if _, err := runBatchOp(ctx, tx, op); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}(priority, store)
+	}
+	close(start)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-ready:
+		case err := <-results:
+			t.Fatalf("writer failed before synchronization: %v", err)
+		case <-ctx.Done():
+			t.Fatal("concurrent writers could not open both snapshots")
+		}
+	}
+	close(release)
+	var successes int
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-results:
+			if err == nil {
+				successes++
+			}
+		case <-ctx.Done():
+			t.Fatal("concurrent batch writers did not finish")
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("concurrent guarded batches: %d succeeded, want one", successes)
+	}
+	comments, err := st.GetIssueComments(ctx, "tbgc-1")
+	if err != nil || len(comments) != 1 {
+		t.Fatalf("concurrent batch comments = %#v, error = %v", comments, err)
+	}
+}
 
 // runBatchScriptInTx is a tiny helper that mirrors what batchCmd.RunE does,
 // minus the cobra/flag plumbing, so tests can drive batch execution against
@@ -45,6 +177,69 @@ func seedBatchTestIssues(t *testing.T, ctx context.Context, st storage.DoltStora
 		if err := st.CreateIssue(ctx, issue, "test"); err != nil {
 			t.Fatalf("seed CreateIssue %s: %v", id, err)
 		}
+	}
+}
+
+func TestBatchCommentCommitsWithUpdate(t *testing.T) {
+	previousActor := getActor()
+	setActor("batch-test")
+	t.Cleanup(func() { setActor(previousActor) })
+	ctx := context.Background()
+	st := newTestStoreWithPrefix(t, filepath.Join(t.TempDir(), ".beads", "beads.db"), "tbc")
+	seedBatchTestIssues(t, ctx, st, "tbc-1", "tbc-2")
+	if err := runBatchScriptInTx(t, ctx, st, "comment tbc-1 \"review complete\"\nupdate tbc-2 priority=1\n"); err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+	comments, err := st.GetIssueComments(ctx, "tbc-1")
+	if err != nil || len(comments) != 1 || comments[0].Text != "review complete" {
+		t.Fatalf("comments = %#v, error = %v", comments, err)
+	}
+	issue, err := st.GetIssue(ctx, "tbc-2")
+	if err != nil || issue.Priority != 1 {
+		t.Fatalf("issue = %#v, error = %v", issue, err)
+	}
+}
+
+func TestBatchCommentRollsBackOnLaterFailure(t *testing.T) {
+	previousActor := getActor()
+	setActor("batch-test")
+	t.Cleanup(func() { setActor(previousActor) })
+	ctx := context.Background()
+	st := newTestStoreWithPrefix(t, filepath.Join(t.TempDir(), ".beads", "beads.db"), "tbrc")
+	seedBatchTestIssues(t, ctx, st, "tbrc-1")
+	if err := runBatchScriptInTx(t, ctx, st, "comment tbrc-1 \"must roll back\"\nclose tbrc-missing\n"); err == nil {
+		t.Fatal("batch with missing issue succeeded")
+	}
+	comments, err := st.GetIssueComments(ctx, "tbrc-1")
+	if err != nil || len(comments) != 0 {
+		t.Fatalf("comments after rollback = %#v, error = %v", comments, err)
+	}
+}
+
+func TestBatchCommentRepeatedAndTemplateGuard(t *testing.T) {
+	previousActor := getActor()
+	setActor("batch-test")
+	t.Cleanup(func() { setActor(previousActor) })
+	ctx := context.Background()
+	st := newTestStoreWithPrefix(t, filepath.Join(t.TempDir(), ".beads", "beads.db"), "tbt")
+	seedBatchTestIssues(t, ctx, st, "tbt-1")
+	if err := runBatchScriptInTx(t, ctx, st, "comment tbt-1 first\ncomment tbt-1 second\n"); err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+	comments, err := st.GetIssueComments(ctx, "tbt-1")
+	if err != nil || len(comments) != 2 || comments[0].Text != "first" || comments[1].Text != "second" || comments[0].ID == comments[1].ID {
+		t.Fatalf("comments = %#v, error = %v", comments, err)
+	}
+	template := &types.Issue{ID: "tbt-2", Title: "template", Status: types.StatusOpen, Priority: 2, IssueType: types.TypeTask, IsTemplate: true}
+	if err := st.CreateIssue(ctx, template, "test"); err != nil {
+		t.Fatalf("create template: %v", err)
+	}
+	if err := runBatchScriptInTx(t, ctx, st, "comment tbt-1 third\ncomment tbt-2 forbidden\n"); err == nil {
+		t.Fatal("batch accepted a comment on a template")
+	}
+	comments, err = st.GetIssueComments(ctx, "tbt-1")
+	if err != nil || len(comments) != 2 {
+		t.Fatalf("comments after rejected batch = %#v, error = %v", comments, err)
 	}
 }
 

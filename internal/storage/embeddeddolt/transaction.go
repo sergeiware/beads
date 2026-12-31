@@ -12,6 +12,7 @@ import (
 	"github.com/steveyegge/beads/internal/storage/issueops"
 	"github.com/steveyegge/beads/internal/storage/versioncontrolops"
 	"github.com/steveyegge/beads/internal/types"
+	publicops "github.com/steveyegge/beads/issueops"
 )
 
 // RunInTransaction executes a function within a database transaction. Its
@@ -332,6 +333,30 @@ func (t *embeddedTransaction) GetLocalMetadata(ctx context.Context, key string) 
 
 func (t *embeddedTransaction) AddComment(ctx context.Context, issueID, actor, comment string) error {
 	return fmt.Errorf("embeddedTransaction: AddComment not implemented")
+}
+
+func (t *embeddedTransaction) AddIssueComment(ctx context.Context, issueID, author, text string) (*types.Comment, error) {
+	table := "comments"
+	if issueops.IsActiveWispInTx(ctx, t.tx, issueID) {
+		table = "wisp_comments"
+	}
+	comment, err := issueops.AddIssueCommentInTx(ctx, t.tx, issueID, author, text)
+	if err != nil {
+		return nil, err
+	}
+	t.dirty.MarkDirty(table)
+	return comment, nil
+}
+
+func (t *embeddedTransaction) GuardedUpdate(ctx context.Context, request publicops.UpdateRequest) (publicops.UpdateResult, error) {
+	result, changed, err := issueops.ExecuteUpdate(ctx, t.tx, request)
+	if err != nil {
+		return result, err
+	}
+	for name := range changed {
+		t.dirty.MarkDirty(name)
+	}
+	return result, nil
 }
 
 func (t *embeddedTransaction) ImportIssueComment(ctx context.Context, issueID, author, text string, createdAt time.Time) (*types.Comment, error) {

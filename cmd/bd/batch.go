@@ -49,13 +49,25 @@ and one dolt commit.
 Grammar (one command per line):
   close <id> [reason...]
   update <id> <key>=<value> [<key>=<value> ...]
+  comment <id> <text...>
   create <type> <priority> <title...>
   dep add <from-id> <to-id> [type]
   dep remove <from-id> <to-id>
   #comment  (blank lines and '# ...' comments are ignored)
 
-Supported 'update' keys: status, priority, title, assignee, force
+Supported 'update' keys: status, priority, title, assignee, force, if_revision
 Supported dependency types: see 'bd dep add --help' (default: blocks)
+
+'if_revision' is an opaque row version read from the issue. A mismatch
+refuses the whole batch. A guarded update must actually change the issue;
+a no-op cannot fence a concurrent writer and is refused. The revision does
+not cover changes to the issue's graph.
+
+For a bulk review, read each issue's revision from 'bd show --json', then
+write guarded updates and single-line comments to a batch file. Keep batches
+small (for example, 50 issues), and record each successful file before
+starting the next. After an ambiguous failure, read back the issues and
+comments before retrying: a lost response can follow a successful commit.
 
 'force' is not a field. An update whose status moves the issue into closed
 (or a configured done status) is refused when it still has open children or
@@ -269,6 +281,9 @@ func parseBatchScript(r io.Reader) ([]batchOp, error) {
 		case "update":
 			op.cmd = "update"
 			op.args = tokens[1:]
+		case "comment":
+			op.cmd = "comment"
+			op.args = tokens[1:]
 		case "create":
 			op.cmd = "create"
 			op.args = tokens[1:]
@@ -286,7 +301,7 @@ func parseBatchScript(r io.Reader) ([]batchOp, error) {
 			}
 			op.args = tokens[2:]
 		default:
-			return nil, fmt.Errorf("line %d: unsupported batch command %q (supported: close, update, create, dep add, dep remove)", lineNo, tokens[0])
+			return nil, fmt.Errorf("line %d: unsupported batch command %q (supported: close, update, comment, create, dep add, dep remove)", lineNo, tokens[0])
 		}
 		ops = append(ops, op)
 	}
@@ -356,6 +371,28 @@ func runBatchOp(ctx context.Context, tx storage.Transaction, op batchOp) (batchO
 	actorName := getActor()
 	result := batchOpResult{Line: op.line, Op: op.cmd}
 	switch op.cmd {
+	case "comment":
+		id, text, err := batchCommentArgs(op.args, actorName)
+		if err != nil {
+			return result, err
+		}
+		issue, err := tx.GetIssue(ctx, id)
+		if err != nil {
+			return result, err
+		}
+		if err := validateIssueUpdatable(id, issue); err != nil {
+			return result, err
+		}
+		writer, ok := tx.(storage.StructuredCommentTransaction)
+		if !ok {
+			return result, fmt.Errorf("structured comments are unavailable in this transaction")
+		}
+		if _, err := writer.AddIssueComment(ctx, id, actorName, text); err != nil {
+			return result, err
+		}
+		result.Target = id
+		return result, nil
+
 	case "close":
 		if len(op.args) < 1 {
 			return result, fmt.Errorf("close requires <id>")
@@ -376,11 +413,23 @@ func runBatchOp(ctx context.Context, tx storage.Transaction, op batchOp) (batchO
 			return result, fmt.Errorf("update requires <id> and at least one key=value")
 		}
 		id := op.args[0]
-		updates, err := parseUpdateKVs(op.args[1:])
+		updates, request, err := batchUpdateArgs(id, op.args[1:], actorName)
 		if err != nil {
 			return result, err
 		}
-		if err := tx.UpdateIssue(ctx, id, updates, actorName); err != nil {
+		if request.ExpectedVersion != nil {
+			writer, ok := tx.(storage.GuardedUpdateTransaction)
+			if !ok {
+				return result, fmt.Errorf("guarded updates are unavailable in this transaction")
+			}
+			updated, err := writer.GuardedUpdate(ctx, request)
+			if err != nil {
+				return result, err
+			}
+			if !updated.Changed {
+				return result, fmt.Errorf("guarded update must change the issue")
+			}
+		} else if err := tx.UpdateIssue(ctx, id, updates, actorName); err != nil {
 			return result, err
 		}
 		result.Target = id
@@ -440,6 +489,63 @@ func runBatchOp(ctx context.Context, tx storage.Transaction, op batchOp) (batchO
 		return result, nil
 	}
 	return result, fmt.Errorf("internal: unhandled batch op %q", op.cmd)
+}
+
+// batchUpdateArgs separates the optional optimistic guard from fields. The
+// guarded path uses the same authorization and lifecycle rules as bd update.
+func batchUpdateArgs(id string, args []string, actor string) (map[string]interface{}, publicops.UpdateRequest, error) {
+	request := publicops.UpdateRequest{Actor: actor, IssueID: id}
+	var fields []string
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "if_revision=") {
+			if request.ExpectedVersion != nil {
+				return nil, request, fmt.Errorf("update: duplicate if_revision")
+			}
+			v, err := types.ParseRevisionToken(strings.TrimPrefix(arg, "if_revision="))
+			if err != nil {
+				return nil, request, fmt.Errorf("update: invalid if_revision")
+			}
+			request.ExpectedVersion = &v
+		} else {
+			fields = append(fields, arg)
+		}
+	}
+	updates, err := parseUpdateKVs(fields)
+	if err != nil {
+		return nil, request, err
+	}
+	if len(updates) == 0 {
+		return nil, request, fmt.Errorf("update requires at least one field")
+	}
+	if value, ok := updates["status"].(string); ok {
+		request.Patch.Status = publicops.Field[publicops.Status]{Set: true, Value: publicops.Status(value)}
+	}
+	if value, ok := updates["priority"].(int); ok {
+		request.Patch.Priority = publicops.Field[int]{Set: true, Value: value}
+	}
+	if value, ok := updates["title"].(string); ok {
+		request.Patch.Title = publicops.Field[string]{Set: true, Value: value}
+	}
+	if value, ok := updates["assignee"].(string); ok {
+		request.Patch.Assignee = publicops.Field[string]{Set: true, Value: value}
+	}
+	if value, ok := updates[issueops.OpForceClosePolicy].(bool); ok {
+		request.ForceClosePolicy = value
+	}
+	return updates, request, nil
+}
+
+func batchCommentArgs(args []string, actor string) (string, string, error) {
+	if len(args) < 2 {
+		return "", "", fmt.Errorf("comment requires <id> and <text>")
+	}
+	text := strings.Join(args[1:], " ")
+	if err := issueops.ValidateAddCommentRequest(publicops.AddCommentRequest{
+		IssueID: args[0], Author: actor, Text: text,
+	}); err != nil {
+		return "", "", err
+	}
+	return args[0], text, nil
 }
 
 // batchDepAddEdge builds the edge a `dep add <from-id> <to-id> [type]` line

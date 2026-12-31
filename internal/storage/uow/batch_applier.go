@@ -378,6 +378,15 @@ func (r *uowApplyRun) runUpdate(ctx context.Context, request publicops.UpdateReq
 	return publicops.UpdateResult{Issue: issue, Changed: claimChanged || !semanticIssueEqual(before, issue)}, nil
 }
 
+// ApplyGuardedUpdateInTx shares the plan's validated, authorized update body
+// with other callers already running inside the same unit of work.
+func ApplyGuardedUpdateInTx(ctx context.Context, uw UnitOfWork, request publicops.UpdateRequest) (publicops.UpdateResult, error) {
+	if err := validateUpdateRequest(request); err != nil {
+		return publicops.UpdateResult{}, err
+	}
+	return (&uowApplyRun{uw: uw}).runUpdate(ctx, request, true)
+}
+
 // applyClose closes one row through the same use case the single close runs, so
 // close policy is evaluated at THIS ITEM against the row as this request has
 // already changed it.

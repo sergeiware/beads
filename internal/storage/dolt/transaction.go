@@ -19,6 +19,7 @@ import (
 	"github.com/steveyegge/beads/internal/storage/sqlbuild"
 	"github.com/steveyegge/beads/internal/storage/versioncontrolops"
 	"github.com/steveyegge/beads/internal/types"
+	publicops "github.com/steveyegge/beads/issueops"
 )
 
 // doltTransaction implements storage.Transaction for Dolt
@@ -1368,6 +1369,40 @@ func (t *doltTransaction) GetLocalMetadata(ctx context.Context, key string) (str
 		return "", nil
 	}
 	return value, wrapQueryError("get local metadata in tx", err)
+}
+
+func (t *doltTransaction) AddIssueComment(ctx context.Context, issueID, author, text string) (*types.Comment, error) {
+	table := "comments"
+	if t.isActiveWisp(ctx, issueID) {
+		if t.ignoredTx != t.regularTx {
+			return nil, fmt.Errorf("batched wisp comments require a shared transaction")
+		}
+		table = "wisp_comments"
+	}
+	comment, err := issueops.AddIssueCommentInTx(ctx, t.txFor(table), issueID, author, text)
+	if err != nil {
+		return nil, err
+	}
+	t.dirty.MarkDirty(table)
+	return comment, nil
+}
+
+func (t *doltTransaction) GuardedUpdate(ctx context.Context, request publicops.UpdateRequest) (publicops.UpdateResult, error) {
+	table := "issues"
+	if t.isActiveWisp(ctx, request.IssueID) {
+		if t.ignoredTx != t.regularTx {
+			return publicops.UpdateResult{}, fmt.Errorf("guarded wisp updates require a shared transaction")
+		}
+		table = "wisps"
+	}
+	result, changed, err := issueops.ExecuteUpdate(ctx, t.txFor(table), request)
+	if err != nil {
+		return result, err
+	}
+	for name := range changed {
+		t.markChanged(table, name)
+	}
+	return result, nil
 }
 
 func (t *doltTransaction) ImportIssueComment(ctx context.Context, issueID, author, text string, createdAt time.Time) (*types.Comment, error) {

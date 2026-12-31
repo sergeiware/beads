@@ -10,6 +10,7 @@ import (
 	"github.com/steveyegge/beads/internal/storage/uow"
 	"github.com/steveyegge/beads/internal/types"
 	"github.com/steveyegge/beads/internal/workapi"
+	publicops "github.com/steveyegge/beads/issueops"
 )
 
 // runBatchProxiedServer executes an already-parsed batch script in ONE
@@ -72,6 +73,29 @@ func runBatchOpUOW(ctx context.Context, uw uow.UnitOfWork, op batchOp) (batchOpR
 	issues := uw.IssueUseCase()
 
 	switch op.cmd {
+	case "comment":
+		id, text, err := batchCommentArgs(op.args, actorName)
+		if err != nil {
+			return result, err
+		}
+		issue, isWisp, err := workapi.GetIssueOrWisp(ctx, workapi.NewUOWDetailSource(uw), id)
+		if err != nil {
+			return result, err
+		}
+		if err := validateIssueUpdatable(id, issue); err != nil {
+			return result, err
+		}
+		if isWisp {
+			_, err = uw.CommentUseCase().AddCommentToWisp(ctx, issue.ID, actorName, text)
+		} else {
+			_, err = uw.CommentUseCase().AddCommentToIssue(ctx, issue.ID, actorName, text)
+		}
+		if err != nil {
+			return result, err
+		}
+		result.Target = id
+		return result, nil
+
 	case "close":
 		if len(op.args) < 1 {
 			return result, fmt.Errorf("close requires <id>")
@@ -106,7 +130,7 @@ func runBatchOpUOW(ctx context.Context, uw uow.UnitOfWork, op batchOp) (batchOpR
 			return result, fmt.Errorf("update requires <id> and at least one key=value")
 		}
 		id := op.args[0]
-		updates, err := parseUpdateKVs(op.args[1:])
+		updates, request, err := batchUpdateArgs(id, op.args[1:], actorName)
 		if err != nil {
 			return result, err
 		}
@@ -114,7 +138,14 @@ func runBatchOpUOW(ctx context.Context, uw uow.UnitOfWork, op batchOp) (batchOpR
 		if err != nil {
 			return result, err
 		}
-		if isWisp {
+		if request.ExpectedVersion != nil {
+			request.IssueID = resolved
+			var updated publicops.UpdateResult
+			updated, err = uow.ApplyGuardedUpdateInTx(ctx, uw, request)
+			if err == nil && !updated.Changed {
+				err = fmt.Errorf("guarded update must change the issue")
+			}
+		} else if isWisp {
 			err = issues.UpdateWisp(ctx, resolved, updates, actorName)
 		} else {
 			err = issues.UpdateIssue(ctx, resolved, updates, actorName)

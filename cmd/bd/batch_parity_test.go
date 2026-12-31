@@ -5,9 +5,12 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/steveyegge/beads/internal/configfile"
+	"github.com/steveyegge/beads/internal/storage/embeddeddolt"
 	"github.com/steveyegge/beads/internal/types"
 )
 
@@ -219,6 +222,87 @@ func TestProxiedServerBatchParity(t *testing.T) {
 	}
 
 	assertBatchParity(t, outcomes["classic"], outcomes["proxied"])
+}
+
+func TestProxiedServerBatchCommentParity(t *testing.T) {
+	requireSharedProxiedServer(t)
+	bd := buildEmbeddedBD(t)
+	for _, env := range newCrossModeEnvs(t, bd, "bcc", "bcp") {
+		id := env.create(t, "Batch comment")
+		commitCount := func() float64 {
+			t.Helper()
+			beadsDir := filepath.Join(env.dir, ".beads")
+			cfg, err := configfile.Load(beadsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, cleanup, err := embeddeddolt.OpenSQL(t.Context(), filepath.Join(beadsDir, "embeddeddolt"), cfg.GetDoltDatabase(), "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			var count float64
+			if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM dolt_log").Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			return count
+		}
+		var before float64
+		if env.mode == "classic" {
+			before = commitCount()
+		}
+		script := fmt.Sprintf("comment %s first\ncomment %s second\n", id, id)
+		out, stderr, code := env.runStdin(t, script, "batch")
+		if code != 0 {
+			t.Fatalf("[%s] batch exit %d: %s %s", env.mode, code, out, stderr)
+		}
+		if env.mode == "classic" {
+			if after := commitCount(); after != before+1 {
+				t.Fatalf("[%s] two comments made %v commits, want one", env.mode, after-before)
+			}
+		}
+		read := func() []types.Comment {
+			t.Helper()
+			out, stderr, code := env.run(t, "comments", id, "--json")
+			if code != 0 {
+				t.Fatalf("[%s] comments exit %d: %s %s", env.mode, code, out, stderr)
+			}
+			var comments []types.Comment
+			if err := json.Unmarshal([]byte(out), &comments); err != nil {
+				t.Fatalf("[%s] decode comments: %v", env.mode, err)
+			}
+			return comments
+		}
+		comments := read()
+		if len(comments) != 2 || comments[0].Text != "first" || comments[1].Text != "second" {
+			t.Fatalf("[%s] comments = %#v", env.mode, comments)
+		}
+		rollback := fmt.Sprintf("comment %s third\nclose zz-nope-999\n", id)
+		if _, _, code := env.runStdin(t, rollback, "batch"); code == 0 {
+			t.Fatalf("[%s] invalid batch succeeded", env.mode)
+		}
+		if comments = read(); len(comments) != 2 {
+			t.Fatalf("[%s] rollback left comments = %#v", env.mode, comments)
+		}
+		var details []struct {
+			Revision string `json:"revision"`
+		}
+		if err := json.Unmarshal([]byte(env.mustRun(t, "show", id, "--json")), &details); err != nil || len(details) != 1 || details[0].Revision == "" {
+			t.Fatalf("[%s] missing revision: %#v (%v)", env.mode, details, err)
+		}
+		revision := details[0].Revision
+		guarded := fmt.Sprintf("comment %s guarded\nupdate %s status=in_progress if_revision=%s\n", id, id, revision)
+		if out, stderr, code := env.runStdin(t, guarded, "batch"); code != 0 {
+			t.Fatalf("[%s] guarded batch exit %d: %s %s", env.mode, code, out, stderr)
+		}
+		stale := fmt.Sprintf("comment %s stale\nupdate %s status=closed if_revision=%s\n", id, id, revision)
+		if _, _, code := env.runStdin(t, stale, "batch"); code == 0 {
+			t.Fatalf("[%s] stale guarded update succeeded", env.mode)
+		}
+		if comments = read(); len(comments) != 3 || comments[2].Text != "guarded" {
+			t.Fatalf("[%s] stale batch changed comments = %#v", env.mode, comments)
+		}
+	}
 }
 
 func assertBatchParity(t *testing.T, classic, proxied batchParityOutcome) {

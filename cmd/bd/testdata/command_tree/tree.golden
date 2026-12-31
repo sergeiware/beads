@@ -465,13 +465,25 @@ bd batch
     | Grammar (one command per line):
     |   close <id> [reason...]
     |   update <id> <key>=<value> [<key>=<value> ...]
+    |   comment <id> <text...>
     |   create <type> <priority> <title...>
     |   dep add <from-id> <to-id> [type]
     |   dep remove <from-id> <to-id>
     |   #comment  (blank lines and '# ...' comments are ignored)
     |
-    | Supported 'update' keys: status, priority, title, assignee, force
+    | Supported 'update' keys: status, priority, title, assignee, force, if_revision
     | Supported dependency types: see 'bd dep add --help' (default: blocks)
+    |
+    | 'if_revision' is an opaque row version read from the issue. A mismatch
+    | refuses the whole batch. A guarded update must actually change the issue;
+    | a no-op cannot fence a concurrent writer and is refused. The revision does
+    | not cover changes to the issue's graph.
+    |
+    | For a bulk review, read each issue's revision from 'bd show --json', then
+    | write guarded updates and single-line comments to a batch file. Keep batches
+    | small (for example, 50 issues), and record each successful file before
+    | starting the next. After an ambiguous failure, read back the issues and
+    | comments before retrying: a lost response can follow a successful commit.
     |
     | 'force' is not a field. An update whose status moves the issue into closed
     | (or a configured done status) is refused when it still has open children or

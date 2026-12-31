@@ -1454,6 +1454,19 @@ type Transaction interface {
 	EventsSince(ctx context.Context, cursor EventCursor, issueID string, limit int) ([]*types.Event, error)
 }
 
+// StructuredCommentTransaction appends a live structured comment inside the
+// current transaction. It is distinct from Transaction.AddComment, which
+// records an audit event rather than a row in the comments table.
+type StructuredCommentTransaction interface {
+	AddIssueComment(ctx context.Context, issueID, author, text string) (*types.Comment, error)
+}
+
+// GuardedUpdateTransaction applies the lifecycle update inside this transaction.
+// The caller must refuse a no-op when it relies on the guard fencing other writes.
+type GuardedUpdateTransaction interface {
+	GuardedUpdate(ctx context.Context, request issueops.UpdateRequest) (issueops.UpdateResult, error)
+}
+
 // IssueLifecycleTransaction is the internal transaction lane for lifecycle
 // transitions that must retain the backend's durable publication semantics.
 // It deliberately extends neither Storage nor Transaction: ordinary callers
