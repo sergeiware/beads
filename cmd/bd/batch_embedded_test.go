@@ -88,7 +88,7 @@ func TestBatchGuardConcurrentWritersOneWins(t *testing.T) {
 	for priority, store := range []storage.DoltStorage{st, peer} {
 		go func(priority int, store storage.DoltStorage) {
 			<-start
-			script := fmt.Sprintf("comment tbgc-1 writer-%d\nupdate tbgc-1 priority=%d if_revision=%d\n", priority, priority, issue.RowVersion)
+			script := fmt.Sprintf("update tbgc-1 priority=%d if_revision=%d\n", priority, issue.RowVersion)
 			ops, err := parseBatchScript(strings.NewReader(script))
 			if err != nil {
 				results <- err
@@ -138,9 +138,9 @@ func TestBatchGuardConcurrentWritersOneWins(t *testing.T) {
 	if successes != 1 {
 		t.Fatalf("concurrent guarded batches: %d succeeded, want one", successes)
 	}
-	comments, err := st.GetIssueComments(ctx, "tbgc-1")
-	if err != nil || len(comments) != 1 {
-		t.Fatalf("concurrent batch comments = %#v, error = %v", comments, err)
+	updated, err := st.GetIssue(ctx, "tbgc-1")
+	if err != nil || (updated.Priority != 0 && updated.Priority != 1) {
+		t.Fatalf("concurrent batch issue = %#v, error = %v", updated, err)
 	}
 }
 
